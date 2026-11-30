@@ -217,8 +217,8 @@ func pullRequestReachability(files []string) map[string][]string {
 			continue
 		}
 
-		workflow, parseErrors := actionlint.Parse(src)
-		if workflow == nil || len(parseErrors) != 0 {
+		workflow, _ := actionlint.Parse(src)
+		if workflow == nil {
 			continue
 		}
 

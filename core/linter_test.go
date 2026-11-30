@@ -181,6 +181,40 @@ jobs:
 	}
 }
 
+func TestRunnerLabelReachabilityWithPartialWorkflowParse(t *testing.T) {
+	root := t.TempDir()
+	workflows := filepath.Join(root, ".github", "workflows")
+	write(t, filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
+	write(t, filepath.Join(workflows, "ci.yml"), `on: pull_request
+jobs:
+  call:
+    uses: ./.github/workflows/build.yml
+`)
+	write(t, filepath.Join(workflows, "build.yml"), `on: workflow_call
+jobs:
+  build:
+    strategy:
+      matrix:
+        include: ${{ fromJson(inputs.config) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - id: upload
+        background: true
+        run: echo
+      - wait: upload
+`)
+
+	for _, err := range scanErrors(t, root) {
+		if err.Kind == "runner-label" && filepath.Base(err.Filepath) == "build.yml" {
+			if !strings.Contains(err.Message, "reachable from pull_request through local reusable workflow calls") {
+				t.Fatalf("finding does not contain pull_request context after a partial parse: %q", err.Message)
+			}
+			return
+		}
+	}
+	t.Fatal("expected an unresolved runner-label finding")
+}
+
 func TestRunnerLabelReachabilityBoundaries(t *testing.T) {
 	target := `on: workflow_call
 jobs:
