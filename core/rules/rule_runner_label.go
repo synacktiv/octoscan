@@ -128,6 +128,19 @@ type RuleRunnerLabel struct {
 	compats map[runnerOSCompat]*actionlint.String
 }
 
+const (
+	unresolvedRunnerLabelMessagePrefix = "runs-on expression "
+	unresolvedRunnerLabelMessageSuffix = " cannot be resolved statically; verify the runner labels it can select."
+)
+
+// IsUnresolvedRunnerLabelFinding reports whether err is a runner-label finding for an expression
+// whose possible labels could not be determined statically.
+func IsUnresolvedRunnerLabelFinding(err *actionlint.Error) bool {
+	return err.Kind == "runner-label" &&
+		strings.HasPrefix(err.Message, unresolvedRunnerLabelMessagePrefix) &&
+		strings.HasSuffix(err.Message, unresolvedRunnerLabelMessageSuffix)
+}
+
 // NewRuleRunnerLabel creates new RuleRunnerLabel instance.
 func NewRuleRunnerLabel() *RuleRunnerLabel {
 	return &RuleRunnerLabel{
@@ -179,7 +192,7 @@ func (rule *RuleRunnerLabel) checkLabelAndConflict(l *actionlint.String, m *acti
 		if len(ss) == 0 {
 			rule.Errorf(
 				l.Pos,
-				"Expression in a label: %q. It might be a self-hosted runner.",
+				unresolvedRunnerLabelMessagePrefix+"%q"+unresolvedRunnerLabelMessageSuffix,
 				l.Value,
 			)
 		} else {

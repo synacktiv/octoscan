@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rhysd/actionlint"
@@ -31,6 +32,18 @@ func write(t *testing.T, path, content string) {
 func scanDir(t *testing.T, dir string) map[string]int {
 	t.Helper()
 
+	errs := scanErrors(t, dir)
+	kinds := map[string]int{}
+	for _, e := range errs {
+		kinds[e.Kind]++
+	}
+
+	return kinds
+}
+
+func scanErrors(t *testing.T, dir string) []*actionlint.Error {
+	t.Helper()
+
 	Internetavailable = false
 
 	l, err := actionlint.NewLinter(io.Discard, &actionlint.LinterOptions{OnRulesCreated: OnRulesCreated})
@@ -43,12 +56,7 @@ func scanDir(t *testing.T, dir string) map[string]int {
 		t.Fatal(err)
 	}
 
-	kinds := map[string]int{}
-	for _, e := range errs {
-		kinds[e.Kind]++
-	}
-
-	return kinds
+	return errs
 }
 
 // A folder of workflows must be scanned for what it contains: not as the repository that contains the folder (examples
@@ -121,4 +129,135 @@ func TestScanFolders(t *testing.T) {
 			t.Fatalf("got %v", got)
 		}
 	})
+}
+
+func TestRunnerLabelPullRequestReachability(t *testing.T) {
+	root := t.TempDir()
+	workflows := filepath.Join(root, ".github", "workflows")
+	write(t, filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
+	write(t, filepath.Join(workflows, "ci.yml"), `on: pull_request
+jobs:
+  call:
+    uses: ./.github/workflows/middle.yml
+`)
+	write(t, filepath.Join(workflows, "middle.yml"), `on: workflow_call
+jobs:
+  call:
+    uses: ./.github/workflows/build.yml
+`)
+	write(t, filepath.Join(workflows, "build.yml"), `on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - run: echo
+`)
+
+	errs := scanErrors(t, root)
+	var finding *actionlint.Error
+	for _, err := range errs {
+		if err.Kind == "runner-label" {
+			if finding != nil {
+				t.Fatalf("got more than one runner-label finding: %v", errs)
+			}
+			finding = err
+		}
+	}
+	if finding == nil {
+		t.Fatal("expected an unresolved runner-label finding")
+	}
+
+	wantPath := "./.github/workflows/ci.yml -> ./.github/workflows/middle.yml -> ./.github/workflows/build.yml"
+	if !strings.Contains(finding.Message, "reachable from pull_request through local reusable workflow calls") ||
+		!strings.Contains(finding.Message, wantPath) {
+		t.Fatalf("finding does not contain the exact pull_request call path: %q", finding.Message)
+	}
+	if strings.Contains(strings.ToLower(finding.Message), "self-hosted") {
+		t.Fatalf("finding claims an unresolved expression selects a self-hosted runner: %q", finding.Message)
+	}
+}
+
+func TestRunnerLabelReachabilityBoundaries(t *testing.T) {
+	target := `on: workflow_call
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - run: echo
+`
+	tests := []struct {
+		name   string
+		caller string
+		target string
+	}{
+		{
+			"pull_request_target is excluded",
+			"on: pull_request_target\njobs:\n  call:\n    uses: ./.github/workflows/build.yml\n",
+			target,
+		},
+		{
+			"external call is excluded",
+			"on: pull_request\njobs:\n  call:\n    uses: octo-org/octo-repo/.github/workflows/build.yml@main\n",
+			target,
+		},
+		{
+			"dynamic call is excluded",
+			"on: pull_request\njobs:\n  call:\n    uses: ${{ inputs.workflow }}\n",
+			target,
+		},
+		{
+			"non-reusable target is excluded",
+			"on: pull_request\njobs:\n  call:\n    uses: ./.github/workflows/build.yml\n",
+			strings.Replace(target, "on: workflow_call", "on: push", 1),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			workflows := filepath.Join(root, ".github", "workflows")
+			write(t, filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
+			write(t, filepath.Join(workflows, "ci.yml"), tt.caller)
+			write(t, filepath.Join(workflows, "build.yml"), tt.target)
+
+			var finding *actionlint.Error
+			for _, err := range scanErrors(t, root) {
+				if err.Kind == "runner-label" && filepath.Base(err.Filepath) == "build.yml" {
+					finding = err
+					break
+				}
+			}
+			if finding == nil {
+				t.Fatal("expected the unresolved runner-label finding to be preserved")
+			}
+			if strings.Contains(finding.Message, "pull_request") {
+				t.Fatalf("finding has excluded reachability context: %q", finding.Message)
+			}
+		})
+	}
+}
+
+func TestRunnerLabelDirectPullRequestReachability(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "ci.yml"), `on: pull_request
+jobs:
+  build:
+    runs-on: ${{ vars.RUNNER }}
+    steps:
+      - run: echo
+`)
+
+	for _, err := range scanErrors(t, root) {
+		if err.Kind == "runner-label" {
+			if !strings.Contains(err.Message, "directly triggered by pull_request") {
+				t.Fatalf("finding does not contain direct pull_request context: %q", err.Message)
+			}
+			return
+		}
+	}
+	t.Fatal("expected an unresolved runner-label finding")
 }

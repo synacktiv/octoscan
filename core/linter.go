@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/synacktiv/octoscan/common"
 	"github.com/synacktiv/octoscan/core/rules"
@@ -193,6 +194,125 @@ func onlineRules() []actionlint.Rule {
 	return res
 }
 
+type workflowReachabilityNode struct {
+	hasPullRequestTrigger bool
+	isReusable            bool
+	calls                 []string
+}
+
+// pullRequestReachability returns one deterministic local-call path from a pull_request workflow
+// to every workflow reachable in the scanned folder. Only static references to workflows in the
+// folder are followed.
+func pullRequestReachability(files []string) map[string][]string {
+	nodes := make(map[string]*workflowReachabilityNode, len(files))
+	filesByRef := make(map[string]string, len(files))
+
+	for _, file := range files {
+		filesByRef[localWorkflowRef(file)] = file
+	}
+
+	for _, file := range files {
+		src, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+
+		workflow, parseErrors := actionlint.Parse(src)
+		if workflow == nil || len(parseErrors) != 0 {
+			continue
+		}
+
+		node := &workflowReachabilityNode{}
+		for _, event := range workflow.On {
+			switch event.EventName() {
+			case "pull_request":
+				node.hasPullRequestTrigger = true
+			case "workflow_call":
+				node.isReusable = true
+			}
+		}
+
+		for _, job := range workflow.Jobs {
+			if job.WorkflowCall == nil || job.WorkflowCall.Uses == nil {
+				continue
+			}
+
+			if target, ok := filesByRef[job.WorkflowCall.Uses.Value]; ok {
+				node.calls = append(node.calls, target)
+			}
+		}
+
+		sort.Strings(node.calls)
+		node.calls = slices.Compact(node.calls)
+		nodes[file] = node
+	}
+
+	roots := make([]string, 0, len(nodes))
+	for file, node := range nodes {
+		if node.hasPullRequestTrigger {
+			roots = append(roots, file)
+		}
+	}
+	sort.Strings(roots)
+
+	paths := make(map[string][]string, len(nodes))
+	queue := make([]string, 0, len(nodes))
+	for _, root := range roots {
+		paths[root] = []string{root}
+		queue = append(queue, root)
+	}
+
+	for i := 0; i < len(queue); i++ {
+		file := queue[i]
+		for _, target := range nodes[file].calls {
+			targetNode, ok := nodes[target]
+			if !ok || !targetNode.isReusable {
+				continue
+			}
+			if _, seen := paths[target]; seen {
+				continue
+			}
+
+			path := append([]string(nil), paths[file]...)
+			paths[target] = append(path, target)
+			queue = append(queue, target)
+		}
+	}
+
+	return paths
+}
+
+func localWorkflowRef(file string) string {
+	return "./.github/workflows/" + filepath.Base(file)
+}
+
+func runnerLabelReachabilityContext(path []string) string {
+	if len(path) == 1 {
+		return " This workflow is directly triggered by pull_request."
+	}
+
+	refs := make([]string, len(path))
+	for i, file := range path {
+		refs[i] = localWorkflowRef(file)
+	}
+
+	return " This workflow is reachable from pull_request through local reusable workflow calls: " +
+		strings.Join(refs, " -> ") + "."
+}
+
+func addRunnerLabelReachability(errs []*actionlint.Error, path []string) {
+	if len(path) == 0 {
+		return
+	}
+
+	context := runnerLabelReachabilityContext(path)
+	for _, err := range errs {
+		if rules.IsUnresolvedRunnerLabelFinding(err) {
+			err.Message += context
+		}
+	}
+}
+
 // lintFolder lints the YAML files of a folder one by one, calling OnFile after each.
 func (l *OctoLinter) lintFolder(folder string) ([]*actionlint.Error, error) {
 	var files []string
@@ -207,6 +327,7 @@ func (l *OctoLinter) lintFolder(folder string) ([]*actionlint.Error, error) {
 	}
 
 	sort.Strings(files)
+	reachability := pullRequestReachability(files)
 
 	var all []*actionlint.Error
 
@@ -218,6 +339,8 @@ func (l *OctoLinter) lintFolder(folder string) ([]*actionlint.Error, error) {
 
 			continue
 		}
+
+		addRunnerLabelReachability(errs, reachability[f])
 
 		if l.OnFile != nil && len(errs) > 0 {
 			l.OnFile(errs)
