@@ -2,6 +2,7 @@ package core
 
 import (
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/rhysd/actionlint"
@@ -164,5 +165,21 @@ func TestRunnerLabels(t *testing.T) {
 				t.Fatalf("got %d findings, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestUnresolvedRunnerLabelExpressionUsesNeutralWording(t *testing.T) {
+	src := "on: workflow_call\njobs:\n  j:\n    runs-on: ${{ inputs.runner }}\n    steps:\n      - run: echo\n"
+	errs := lint(t, "runner-label", src)
+	if len(errs) != 1 {
+		t.Fatalf("got %d findings, want 1", len(errs))
+	}
+
+	message := errs[0].Message
+	if !strings.Contains(message, "cannot be resolved statically") {
+		t.Fatalf("finding does not explain the unresolved expression: %q", message)
+	}
+	if strings.Contains(strings.ToLower(message), "self-hosted") {
+		t.Fatalf("finding claims an unresolved expression selects a self-hosted runner: %q", message)
 	}
 }
